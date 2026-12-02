@@ -1,9 +1,9 @@
 #![allow(dead_code)]
 //! Versioned exports and `#[deprecated]` passthrough.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use axum::{extract::Path as AxPath, Json};
+use axum::{extract::Path, Json};
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -26,7 +26,7 @@ pub mod v1 {
     /// Get one todo.
     #[deprecated(since = "2.0.0", note = "Use the v2 `getTodo` instead.")]
     #[tsroute::get("/v1/todos/{id}")]
-    pub async fn get_todo(AxPath(id): AxPath<u64>) -> Json<TodoV1> {
+    pub async fn get_todo(Path(id): Path<u64>) -> Json<TodoV1> {
         Json(TodoV1 {
             id,
             title: String::new(),
@@ -35,7 +35,7 @@ pub mod v1 {
 
     #[deprecated]
     #[tsroute::delete("/v1/todos/{id}")]
-    pub async fn delete_todo(AxPath(_id): AxPath<u64>) {}
+    pub async fn delete_todo(Path(_id): Path<u64>) {}
 }
 
 pub mod v2 {
@@ -43,7 +43,7 @@ pub mod v2 {
 
     /// Get one todo.
     #[tsroute::get("/v2/todos/{id}")]
-    pub async fn get_todo(AxPath(id): AxPath<u64>) -> Json<TodoV2> {
+    pub async fn get_todo(Path(id): Path<u64>) -> Json<TodoV2> {
         Json(TodoV2 {
             id,
             title: String::new(),
@@ -64,7 +64,7 @@ fn render(e: tsroute::Exporter) -> Vec<(PathBuf, String)> {
 
 fn file<'a>(out: &'a [(PathBuf, String)], path: &str) -> &'a str {
     out.iter()
-        .find(|(p, _)| p == Path::new(path))
+        .find(|(p, _)| p == std::path::Path::new(path))
         .map(|(_, c)| c.as_str())
         .unwrap_or_else(|| panic!("{path} not rendered"))
 }
