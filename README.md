@@ -95,6 +95,31 @@ generated TypeScript is out of date; re-run the export. Stale files:
 
 Use `.only_module("my_app::public")` to leave internal routes out of the client.
 
+## Versioning and deprecation
+
+By default the generated client tracks the API exactly, and the CI check fails on any drift. That suits a team that ships the frontend and backend together. When frontends roll out on their own schedule, keep each API version in its own module and export one client per version:
+
+```rust
+mod v1 { #[tsroute::get("/v1/todos/{id}")] pub async fn get_todo(/* ... */) { /* ... */ } }
+mod v2 { #[tsroute::get("/v2/todos/{id}")] pub async fn get_todo(/* ... */) { /* ... */ } }
+
+let app = tsroute::routes![v1::get_todo, v2::get_todo];
+
+tsroute::Exporter::new()
+    .client("web/src/api/client.ts")
+    .react_query("web/src/api/hooks.ts")
+    .version("v1", "my_app::v1")   // writes web/src/api/v1/client.ts and v1/hooks.ts
+    .version("v2", "my_app::v2")   // writes web/src/api/v2/client.ts and v2/hooks.ts
+    .sync()
+    .unwrap();
+```
+
+Each version gets its own files and its own drift check, and the same handler name can appear in more than one version. Routes outside every version module are left out. Put the version in the attribute path rather than in `Router::nest`, because the generator only sees the attribute path. An import override such as `.react_query_import("@/api/{version}/client")` has `{version}` filled in.
+
+Mark a handler `#[deprecated]` and the generated function and hook get a matching `@deprecated` JSDoc tag, so editors strike through every call site. The `note` becomes the tag's text. `routes!` still accepts deprecated handlers without a warning.
+
+**What needs a new version.** Additive changes are safe for existing clients: new routes, new response fields and new optional inputs. The generated Zod schemas drop unknown keys, so `withValidation` keeps passing when the server adds fields. Removing or renaming a field, changing its type, making an input required or changing the error shape breaks existing callers. Handle those with an expand-and-contract change or a new version, deprecate the old route, and remove it on a set date.
+
 ## Runtime validation with Zod
 
 TypeScript types disappear at runtime. If a proxy, an old deploy or a bug sends the wrong shape, nothing stops it reaching your UI. Add `.zod("…/schemas.ts")` and tsroute also generates a [Zod](https://zod.dev) v4 schema for every type (tested with Zod 4.6):

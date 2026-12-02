@@ -21,7 +21,8 @@ macro_rules! method_attr {
         /// ```
         ///
         /// Options: `error = Type` (the JSON error body, must implement `ts_rs::TS`)
-        /// and `name = "customClientName"`.
+        /// and `name = "customClientName"`. A `#[deprecated]` attribute on the
+        /// handler becomes `@deprecated` JSDoc on the generated client and hook.
         #[proc_macro_attribute]
         pub fn $name(attr: TokenStream, item: TokenStream) -> TokenStream {
             let args = parse_macro_input!(attr as RouteArgs);
@@ -159,6 +160,35 @@ fn classify_response(ty: &Type) -> Response {
     }
 }
 
+/// The note from a `#[deprecated]` attribute on the handler: `Some("")` when it
+/// has no note, `None` when the handler is not deprecated.
+fn deprecation(func: &ItemFn) -> syn::Result<Option<String>> {
+    let Some(attr) = func.attrs.iter().find(|a| a.path().is_ident("deprecated")) else {
+        return Ok(None);
+    };
+    let note = match &attr.meta {
+        Meta::Path(_) => String::new(),
+        Meta::NameValue(nv) => match &nv.value {
+            Expr::Lit(ExprLit {
+                lit: Lit::Str(s), ..
+            }) => s.value(),
+            other => return Err(syn::Error::new(other.span(), "expected a string")),
+        },
+        Meta::List(_) => {
+            let mut note = String::new();
+            attr.parse_nested_meta(|m| {
+                let value: LitStr = m.value()?.parse()?;
+                if m.path.is_ident("note") {
+                    note = value.value();
+                }
+                Ok(())
+            })?;
+            note
+        }
+    };
+    Ok(Some(note.trim().to_string()))
+}
+
 fn expand(method: &str, args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
     let fn_name = &func.sig.ident;
     let vis = &func.vis;
@@ -193,6 +223,10 @@ fn expand(method: &str, args: RouteArgs, func: ItemFn) -> syn::Result<TokenStrea
         })
         .collect();
     let docs = docs.join("\n");
+    let deprecated = match deprecation(&func)? {
+        Some(note) => quote!(::core::option::Option::Some(#note)),
+        None => quote!(::core::option::Option::None),
+    };
 
     // Extractors.
     let mut path_spec = quote!(::tsroute::PathSpec::None);
@@ -313,6 +347,7 @@ fn expand(method: &str, args: RouteArgs, func: ItemFn) -> syn::Result<TokenStrea
                 client_name: #client_name,
                 module: ::core::module_path!(),
                 docs: #docs,
+                deprecated: #deprecated,
                 path_spec: #path_spec,
                 query: #query,
                 body: #body,

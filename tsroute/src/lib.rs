@@ -61,6 +61,8 @@ macro_rules! routes {
     ($($($seg:ident)::+),* $(,)?) => {{
         let router = $crate::__private::axum::Router::new();
         $(
+            // A `#[deprecated]` handler still has to be routed until it is removed.
+            #[allow(deprecated)]
             let router = router.route(
                 $($seg)::+::PATH,
                 $crate::__private::axum::routing::on($($seg)::+::METHOD, $($seg)::+),
@@ -113,6 +115,8 @@ pub struct RouteInfo {
     pub client_name: &'static str,
     pub module: &'static str,
     pub docs: &'static str,
+    /// The note from `#[deprecated]` on the handler (`Some("")` without a note).
+    pub deprecated: Option<&'static str>,
     pub path_spec: PathSpec,
     pub query: Option<TypeRef>,
     pub body: Option<TypeRef>,
@@ -246,6 +250,32 @@ pub struct Exporter {
     zod: Option<PathBuf>,
     zod_import: Option<String>,
     module_prefix: Option<String>,
+    versions: Vec<(String, String)>,
+}
+
+/// Whether `module` is `prefix` or lives under it.
+fn in_module(module: &str, prefix: &str) -> bool {
+    module == prefix
+        || module
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.starts_with("::"))
+}
+
+/// Fill `{version}` in an import specifier override.
+fn with_version(specifier: &str, version: Option<&str>) -> String {
+    match version {
+        Some(v) => specifier.replace("{version}", v),
+        None => specifier.to_string(),
+    }
+}
+
+/// `web/api/client.ts` with version `v1` becomes `web/api/v1/client.ts`.
+fn version_path(path: &Path, version: &str) -> PathBuf {
+    let file = path.file_name().unwrap_or_default();
+    path.parent()
+        .unwrap_or(Path::new(""))
+        .join(version)
+        .join(file)
 }
 
 impl Exporter {
@@ -273,14 +303,16 @@ impl Exporter {
     }
 
     /// Override the import specifier the Zod file uses for the client
-    /// (defaults to a relative path, e.g. `./client`).
+    /// (defaults to a relative path, e.g. `./client`). With
+    /// [`version`](Self::version), `{version}` is replaced by the version name.
     pub fn zod_import(mut self, specifier: impl Into<String>) -> Self {
         self.zod_import = Some(specifier.into());
         self
     }
 
     /// Override the import specifier the hooks file uses for the client
-    /// (defaults to a relative path, e.g. `./client`).
+    /// (defaults to a relative path, e.g. `./client`). With
+    /// [`version`](Self::version), `{version}` is replaced by the version name.
     pub fn react_query_import(mut self, specifier: impl Into<String>) -> Self {
         self.react_query_import = Some(specifier.into());
         self
@@ -293,34 +325,85 @@ impl Exporter {
         self
     }
 
-    fn routes(&self) -> Vec<&'static RouteInfo> {
+    /// Generate a separate set of outputs for one API version, from the
+    /// handlers under `module` (e.g. `"my_api::v1"`). Call it once per version.
+    ///
+    /// Each output path gets a `name` folder before its file name, so
+    /// `.client("web/api/client.ts").version("v1", "my_api::v1")` writes
+    /// `web/api/v1/client.ts`. Every version has its own drift check, and the
+    /// same handler name may appear in more than one version. Routes outside
+    /// every version module are left out.
+    pub fn version(mut self, name: impl Into<String>, module: impl Into<String>) -> Self {
+        self.versions.push((name.into(), module.into()));
+        self
+    }
+
+    fn routes(&self, version_module: Option<&str>) -> Vec<&'static RouteInfo> {
         registered_routes()
             .into_iter()
-            .filter(|r| match &self.module_prefix {
-                Some(p) => r.module == p || r.module.starts_with(&format!("{p}::")),
-                None => true,
+            .filter(|r| {
+                self.module_prefix
+                    .as_deref()
+                    .is_none_or(|p| in_module(r.module, p))
             })
+            .filter(|r| version_module.is_none_or(|p| in_module(r.module, p)))
             .collect()
     }
 
     /// Render all configured outputs as `(path, contents)`.
     pub fn render(&self) -> Result<Vec<(PathBuf, String)>, Error> {
-        let client_path = self.client.clone().ok_or(Error::NoOutputs)?;
-        let model = build_model(&self.routes())?;
-        let mut out = vec![(client_path.clone(), render_client(&model))];
-        if let Some(hooks_path) = &self.react_query {
-            let import = match &self.react_query_import {
-                Some(s) => s.clone(),
-                None => relative_import(hooks_path, &client_path),
-            };
-            out.push((hooks_path.clone(), render_hooks(&model, &import)));
+        let client = self.client.clone().ok_or(Error::NoOutputs)?;
+        if self.versions.is_empty() {
+            return self.render_set(
+                None,
+                &self.routes(None),
+                client,
+                self.react_query.clone(),
+                self.zod.clone(),
+            );
         }
-        if let Some(zod_path) = &self.zod {
-            let import = match &self.zod_import {
-                Some(s) => s.clone(),
-                None => relative_import(zod_path, &client_path),
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (name, module) in &self.versions {
+            if !seen.insert(name) {
+                return Err(Error::Conflict(format!(
+                    "API version `{name}` is configured twice"
+                )));
+            }
+            out.extend(self.render_set(
+                Some(name.as_str()),
+                &self.routes(Some(module.as_str())),
+                version_path(&client, name),
+                self.react_query.as_deref().map(|p| version_path(p, name)),
+                self.zod.as_deref().map(|p| version_path(p, name)),
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn render_set(
+        &self,
+        version: Option<&str>,
+        routes: &[&'static RouteInfo],
+        client_path: PathBuf,
+        hooks_path: Option<PathBuf>,
+        zod_path: Option<PathBuf>,
+    ) -> Result<Vec<(PathBuf, String)>, Error> {
+        let model = build_model(routes)?;
+        let mut out = vec![(client_path.clone(), render_client(&model))];
+        if let Some(hooks_path) = hooks_path {
+            let import = match &self.react_query_import {
+                Some(s) => with_version(s, version),
+                None => relative_import(&hooks_path, &client_path),
             };
-            out.push((zod_path.clone(), zod::render(&model, &import)));
+            out.push((hooks_path, render_hooks(&model, &import)));
+        }
+        if let Some(zod_path) = zod_path {
+            let import = match &self.zod_import {
+                Some(s) => with_version(s, version),
+                None => relative_import(&zod_path, &client_path),
+            };
+            out.push((zod_path, zod::render(&model, &import)));
         }
         Ok(out)
     }
@@ -733,6 +816,11 @@ fn write_jsdoc(s: &mut String, indent: &str, r: &RouteModel) {
     }
     let _ = writeln!(s, "{indent} * `{} {}`", r.info.method, r.info.path);
     let _ = writeln!(s, "{indent} * @throws {{ApiError<{}>}}", r.error);
+    if let Some(note) = r.info.deprecated {
+        let note = note.replace("*/", "*\\/").replace('\n', " ");
+        let line = format!("@deprecated {}", note.trim());
+        let _ = writeln!(s, "{indent} * {}", line.trim_end());
+    }
     let _ = writeln!(s, "{indent} */");
 }
 
