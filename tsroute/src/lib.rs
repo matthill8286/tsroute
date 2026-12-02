@@ -255,7 +255,10 @@ pub struct Exporter {
 
 /// Whether `module` is `prefix` or lives under it.
 fn in_module(module: &str, prefix: &str) -> bool {
-    module == prefix || module.strip_prefix(prefix).is_some_and(|r| r.starts_with("::"))
+    module == prefix
+        || module
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.starts_with("::"))
 }
 
 /// Fill `{version}` in an import specifier override.
@@ -269,7 +272,10 @@ fn with_version(specifier: &str, version: Option<&str>) -> String {
 /// `web/api/client.ts` with version `v1` becomes `web/api/v1/client.ts`.
 fn version_path(path: &Path, version: &str) -> PathBuf {
     let file = path.file_name().unwrap_or_default();
-    path.parent().unwrap_or(Path::new("")).join(version).join(file)
+    path.parent()
+        .unwrap_or(Path::new(""))
+        .join(version)
+        .join(file)
 }
 
 impl Exporter {
@@ -335,7 +341,11 @@ impl Exporter {
     fn routes(&self, version_module: Option<&str>) -> Vec<&'static RouteInfo> {
         registered_routes()
             .into_iter()
-            .filter(|r| self.module_prefix.as_deref().is_none_or(|p| in_module(r.module, p)))
+            .filter(|r| {
+                self.module_prefix
+                    .as_deref()
+                    .is_none_or(|p| in_module(r.module, p))
+            })
             .filter(|r| version_module.is_none_or(|p| in_module(r.module, p)))
             .collect()
     }
@@ -356,7 +366,9 @@ impl Exporter {
         let mut out = Vec::new();
         for (name, module) in &self.versions {
             if !seen.insert(name) {
-                return Err(Error::Conflict(format!("API version `{name}` is configured twice")));
+                return Err(Error::Conflict(format!(
+                    "API version `{name}` is configured twice"
+                )));
             }
             out.extend(self.render_set(
                 Some(name.as_str()),
